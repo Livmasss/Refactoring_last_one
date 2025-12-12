@@ -1,3 +1,7 @@
+# docker-compose.yml - Интегрированная конфигурация
+
+version: '3.8'
+
 networks:
   backend:
 
@@ -5,8 +9,12 @@ volumes:
   pgdata:
   appdata:
   csvdata:
+  postgres_iss_data:
 
 services:
+  # ============================================================================
+  # PostgreSQL (основная БД для monolith - Laravel + PHP)
+  # ============================================================================
   db:
     image: postgres:16
     container_name: iss_db
@@ -27,24 +35,110 @@ services:
     ports:
       - "5432:5432"
 
-  rust_iss:
-    build:
-      context: ./services/rust-iss
-    container_name: rust_iss
+  # ============================================================================
+  # PostgreSQL для rust-iss (отдельная БД - для cosmic data aggregation)
+  # ============================================================================
+  postgres_iss:
+    image: postgres:15-alpine
+    container_name: postgres_iss
     environment:
-      DATABASE_URL: ${DATABASE_URL:-postgres://monouser:monopass@db:5432/monolith}
-      NASA_API_URL: ${NASA_API_URL:-}
-      NASA_API_KEY: ${NASA_API_KEY:-}
-      FETCH_EVERY_SECONDS: ${FETCH_EVERY_SECONDS:-600}
-      WHERE_ISS_URL: ${WHERE_ISS_URL:-https://api.wheretheiss.at/v1/satellites/25544}
-    depends_on:
-      db:
-        condition: service_healthy
+      POSTGRES_DB: rust_iss
+      POSTGRES_USER: rust_user
+      POSTGRES_PASSWORD: rust_pass
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U rust_user -d rust_iss"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+    volumes:
+      - postgres_iss_data:/var/lib/postgresql/data
     networks:
       - backend
     ports:
-      - "8081:3000"
+      - "5433:5432"  # ← Другой порт! Чтобы не конфликтовать с основной БД
 
+  # ============================================================================
+  # Rust ISS Microservice (новый сервис для aggreation cosmic data)
+  # ============================================================================
+  rust_iss:
+    build:
+      context: ./services/rust-iss
+      dockerfile: Dockerfile
+    container_name: rust_iss_service
+    environment:
+      # Database
+      DATABASE_URL: postgres://rust_user:rust_pass@postgres_iss:5432/rust_iss
+      DB_POOL_SIZE: 5
+      
+      # Server
+      SERVER_HOST: 0.0.0.0
+      SERVER_PORT: 3000
+      
+      # NASA API
+      NASA_API_URL: https://visualization.osdr.nasa.gov/biodata/api/v2/datasets/?format=json
+      NASA_API_KEY: ${NASA_API_KEY:-demo}
+      
+      # ISS
+      WHERE_ISS_URL: https://api.wheretheiss.at/v1/satellites/25544
+      ISS_EVERY_SECONDS: 120
+      
+      # OSDR
+      OSDR_EVERY_SECONDS: 600
+      OSDR_LIST_LIMIT: 20
+      
+      # APOD
+      APOD_EVERY_SECONDS: 43200
+      
+      # NeoWs
+      NEO_EVERY_SECONDS: 7200
+      
+      # DONKI
+      DONKI_EVERY_SECONDS: 3600
+      
+      # SpaceX
+      SPACEX_EVERY_SECONDS: 3600
+      
+      # HTTP Client
+      HTTP_TIMEOUT_SECS: 30
+      HTTP_CONNECT_TIMEOUT_SECS: 10
+      HTTP_READ_TIMEOUT_SECS: 20
+      
+      # Retry
+      RETRY_COUNT: 3
+      RETRY_BACKOFF_MS: 500
+      
+      # Rate Limiting
+      RATE_LIMIT_REQUESTS: 100
+      RATE_LIMIT_WINDOW_SECS: 60
+      
+      # User Agent
+      USER_AGENT: rust-iss/0.2.0 (+https://github.com/user/rust-iss)
+      
+      # Logging
+      RUST_LOG: ${RUST_LOG:-info}
+    
+    depends_on:
+      postgres_iss:
+        condition: service_healthy
+    
+    networks:
+      - backend
+    
+    ports:
+      - "8082:3000"  # ← Rust ISS на порту 8082
+    
+    restart: unless-stopped
+    
+    healthcheck:
+      test: ["CMD", "curl", "-f", "http://localhost:3000/health"]
+      interval: 30s
+      timeout: 10s
+      retries: 3
+      start_period: 40s
+
+  # ============================================================================
+  # PHP Web (Laravel) - как было
+  # ============================================================================
   php:
     build:
       context: ./services/php-web
@@ -68,14 +162,16 @@ services:
     depends_on:
       db:
         condition: service_healthy
-      rust_iss:
-        condition: service_started
     networks:
       - backend
+    
     volumes:
       - appdata:/var/www/html
       - ./services/php-web/laravel-patches:/opt/laravel-patches:ro
-
+    
+  # ============================================================================
+  # Nginx (frontend) - как было
+  # ============================================================================
   nginx:
     image: nginx:1.27-alpine
     container_name: web_nginx
@@ -89,6 +185,9 @@ services:
     ports:
       - "8080:80"
 
+  # ============================================================================
+  # CSV Generator - как было
+  # ============================================================================
   csv_generator:
     build:
       context: ./services/csv-generator
@@ -108,3 +207,4 @@ services:
       - csvdata:/data/csv
     networks:
       - backend
+    restart: unless-stopped
