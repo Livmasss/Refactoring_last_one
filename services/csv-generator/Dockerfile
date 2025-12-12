@@ -2,8 +2,7 @@
 FROM golang:1.22-alpine AS builder
 RUN apk add --no-cache git ca-certificates
 WORKDIR /app
-COPY go.mod ./
-COPY main.go .
+COPY . . 
 RUN go mod tidy && CGO_ENABLED=0 GOOS=linux go build -o csv_generator .
 
 # Runtime stage

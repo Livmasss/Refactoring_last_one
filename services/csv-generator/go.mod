@@ -1,4 +1,4 @@
-module csv-generator
+module refac/csv-generator
 
 go 1.22
 
